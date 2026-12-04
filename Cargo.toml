@@ -1,0 +1,28 @@
+[package]
+name = "zui_translator"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[lib]
+name = "zui_translator"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+# 词典查询（依赖 tarkka，多一个 zstd 的 C 库）；第一次编译先不开，翻译跑通后再开
+dictionary = ["translator/dictionary"]
+# 文字识别（OCR，PP-OCR 模型，依赖 C++ 推理库 MNN）+ 把译文画回图片（纯 Rust 的文字排版渲染，不增加 C++ 依赖）。默认关闭：不开时编出来的产物和以前完全一样。
+ocr = ["translator/ppocr", "translator/image-render"]
+
+[dependencies]
+serde_json = "1"
+# 与安卓翻译应用相同的写法（不带 rev），版本由 Cargo.lock 锁定，
+# Cargo.lock 直接取自该应用，保证 slimt / cld2 等底层库版本一致。
+translator = { git = "https://github.com/DavidVentura/translator-rs.git", default-features = false, features = ["html"] }
+
+[profile.release]
+lto = "thin"
+debug = false
+strip = "debuginfo"
