@@ -1,0 +1,181 @@
+name: build-native
+
+on:
+  workflow_dispatch:
+    inputs:
+      dictionary:
+        description: 编入词典查询（第一次编译建议关闭）
+        type: boolean
+        default: false
+      ocr:
+        description: 编入文字识别（OCR，会多编一个 C++ 推理库 MNN，编译更久；不开时产物和以前完全一样）
+        type: boolean
+        default: false
+  push:
+    branches: [main, master]
+
+env:
+  NDK_VERSION: 28.0.13004108   # 与安卓翻译应用使用的 NDK 完全一致
+  # 要编入哪些可选功能：词典、文字识别，各自独立开关（都不开就是最基础的翻译核心）
+  FEAT: ${{ (inputs.dictionary && inputs.ocr) && '--features dictionary,ocr' || inputs.dictionary && '--features dictionary' || inputs.ocr && '--features ocr' || '' }}
+
+jobs:
+  # ---------------------------------------------------------------- 安卓 arm64
+  android-arm64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: 安装构建工具和 NDK
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}"
+      - name: 编译
+        shell: bash
+        run: |
+          NDK="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          export ANDROID_NDK_ROOT="$NDK" ANDROID_NDK_HOME="$NDK"
+          export CMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake"
+          export ANDROID_ABI=arm64-v8a ANDROID_PLATFORM=android-23 CMAKE_GENERATOR=Ninja
+          RT="$NDK/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/19/lib/linux/libclang_rt.builtins-aarch64-android.a"
+          export CARGO_ENCODED_RUSTFLAGS="$(printf -- '-C\x1flink-arg=-Wl,--threads=1\x1f-C\x1flink-arg=%s' "$RT")"
+          cargo ndk build --lib --target arm64-v8a --release \
+            --platform 23 --link-libcxx-shared --output-dir out $FEAT 2>&1 | tee build.log
+      - name: 记录版本与产物
+        if: always()
+        shell: bash
+        run: |
+          { echo "NDK $NDK_VERSION"; rustc --version; cargo --version; cmake --version | head -1; ninja --version; } > versions.txt 2>&1 || true
+          ls -la out/arm64-v8a > deps.txt 2>&1 || echo "没有生成产物" > deps.txt
+          echo "${{ job.status }}" > status.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-android-arm64
+          path: |
+            build.log
+            versions.txt
+            deps.txt
+            status.txt
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-v8a
+          path: out/arm64-v8a/*.so
+
+  # ------------------------------------------- Windows（方案 A：Linux 上交叉编译）
+  # crt=static：把 C/C++ 运行库编进 dll，用户电脑不用装 VC++ 运行库（这是目标）。
+  # crt=dynamic：保底，万一 static 编不过，至少能拿到一个可以先测功能的 dll。
+  windows-xwin:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        crt: [static, dynamic]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin
+      - name: 安装构建工具（MSVC 标准库要求 clang 19 以上，系统自带的是 18，所以装 20）
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 20
+          sudo apt-get install -y llvm-20 lld-20
+          echo "/usr/lib/llvm-20/bin" >> "$GITHUB_PATH"
+          /usr/lib/llvm-20/bin/clang --version
+      - name: 编译
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.crt == 'static' && '-C target-feature=+crt-static' || '' }}
+        run: |
+          if [ "${{ matrix.crt }}" = "static" ]; then
+            export CMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/ci/static-crt.cmake"
+          fi
+          cargo xwin build --release --target x86_64-pc-windows-msvc $FEAT 2>&1 | tee build.log
+      - name: 记录版本与 dll 依赖
+        if: always()
+        shell: bash
+        run: |
+          { rustc --version; cargo --version; cmake --version | head -1; clang --version | head -1; } > versions.txt 2>&1 || true
+          { echo "（出现 VCRUNTIME140 / MSVCP140 就说明还需要 VC++ 运行库）"; llvm-objdump -p target/x86_64-pc-windows-msvc/release/zui_translator.dll | grep -i "DLL Name"; } > deps.txt 2>&1 || echo "没有生成 dll" >> deps.txt
+          echo "${{ job.status }}" > status.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-windows-xwin-${{ matrix.crt }}
+          path: |
+            build.log
+            versions.txt
+            deps.txt
+            status.txt
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-xwin-${{ matrix.crt }}
+          path: target/x86_64-pc-windows-msvc/release/zui_translator.dll
+
+  # ---------------------------------------------------------------- 最终日志
+  # 所有任务跑完（无论成功失败）后，把每个任务的状态、工具版本、dll 依赖、
+  # 报错行和日志结尾汇总成一个文件：下载 artifact "final-log"，直接发给我即可。
+  summary:
+    needs: [android-arm64, windows-xwin]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: log-*
+          path: logs
+      - name: 汇总
+        shell: bash
+        run: |
+          OUT=final-log.txt
+          {
+            echo "===== 编译最终日志 ====="
+            echo "时间: $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
+            echo "提交: $GITHUB_SHA"
+            echo "词典功能: ${{ inputs.dictionary || 'false' }}"
+            echo "文字识别功能: ${{ inputs.ocr || 'false' }}"
+            echo
+            echo "===== 各任务结果 ====="
+            echo "android-arm64: ${{ needs.android-arm64.result }}"
+            echo "windows-xwin（static+dynamic 合并）: ${{ needs.windows-xwin.result }}"
+            echo
+            if [ ! -d logs ] || [ -z "$(ls -A logs 2>/dev/null)" ]; then
+              echo "没有收集到任何日志（任务可能在开始前就失败了，请直接去 Actions 页面看）。"
+            fi
+            for d in logs/*/; do
+              [ -d "$d" ] || continue
+              echo
+              echo "################ $(basename "$d") ################"
+              echo "状态: $(cat "$d/status.txt" 2>/dev/null || echo 未知)"
+              [ -f "$d/versions.txt" ] && { echo "--- 工具版本 ---"; cat "$d/versions.txt"; }
+              [ -f "$d/deps.txt" ] && { echo "--- 产物 / dll 依赖 ---"; cat "$d/deps.txt"; }
+              if [ -f "$d/build.log" ]; then
+                echo "--- 报错行（含前后 3 行，最多 300 行）---"
+                grep -n -i -B3 -A3 -E 'error(\[|:)|\bfailed\b|undefined|unresolved|LNK[0-9]+|fatal|CMake Error|panicked' "$d/build.log" | head -n 300 || true
+                echo "--- 日志最后 120 行 ---"
+                tail -n 120 "$d/build.log"
+              fi
+            done
+          } > "$OUT"
+          { echo '### 编译结果'; echo '- android-arm64: ${{ needs.android-arm64.result }}'; echo '- windows-xwin: ${{ needs.windows-xwin.result }}'; echo; echo '下载 artifact **final-log**，把里面的 final-log.txt 发给 Claude。'; } >> "$GITHUB_STEP_SUMMARY"
+          wc -c "$OUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final-log
+          path: final-log.txt
